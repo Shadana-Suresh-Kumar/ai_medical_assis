@@ -1,0 +1,11 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.vscode/
+.DS_Store
+Thumbs.db
+data/health_risk.db
+data/diabetes_012_health_indicators_BRFSS2015.csv

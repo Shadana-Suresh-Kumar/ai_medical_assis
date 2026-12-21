@@ -1,0 +1,15 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.env
+.git/
+*.db
+.vscode/
+.DS_Store
+Thumbs.db
+data/diabetes_012_health_indicators_BRFSS2015.csv
+data/processed/
+models/keras_*
+models/xgb_risk_model.joblib
+README.md
