@@ -20,10 +20,10 @@ RUN useradd -m -u 1000 user && \
     mkdir -p /home/user/.cache/huggingface && \
     chown -R user:user /app /home/user
 
-COPY requirements.txt .
+COPY requirements-api.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch && \
-    pip install --no-cache-dir -r requirements.txt
+    pip install --no-cache-dir -r requirements-api.txt
 
 USER user
 

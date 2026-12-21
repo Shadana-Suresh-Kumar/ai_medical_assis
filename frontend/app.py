@@ -1,8 +1,13 @@
 import html
 import io
 import os
+import sys
 import textwrap
 from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 import altair as alt
 import matplotlib
@@ -14,12 +19,30 @@ import pandas as pd
 import requests
 import streamlit as st
 
-API_BASE = os.getenv("API_BASE_URL", "http://127.0.0.1:8000")
+from src.cloud_assistant import LightweightMedicalAssistant
+from src.risk_service import load_risk_model, predict_risk_from_dict
+
+
+def _get_config(key: str, default: str = "") -> str:
+    val = os.getenv(key)
+    if val:
+        return val.strip()
+    try:
+        secret_val = st.secrets.get(key)
+        if secret_val is not None:
+            return str(secret_val).strip()
+    except Exception:
+        pass
+    return default
+
+
+APP_MODE = _get_config("APP_MODE", "auto").lower()  # "auto" | "api" | "standalone"
+API_BASE = _get_config("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 HEALTH_URL = f"{API_BASE}/health"
 PREDICT_URL = f"{API_BASE}/predict"
 ASSISTANT_URL = f"{API_BASE}/ask-assistant"
 
-FIGURES_DIR = Path(__file__).resolve().parent.parent / "reports" / "figures"
+FIGURES_DIR = PROJECT_ROOT / "reports" / "figures"
 
 LOW_RISK_COLOR = "#1B7A43"
 MEDIUM_RISK_COLOR = "#D97706"
@@ -238,15 +261,44 @@ def apply_preset(preset_key: str) -> None:
         st.session_state[f"form_{field}"] = val
 
 
+@st.cache_resource
+def get_local_risk_model():
+    return load_risk_model()
+
+
+@st.cache_resource
+def get_local_assistant() -> LightweightMedicalAssistant:
+    return LightweightMedicalAssistant()
+
+
 def check_api_health() -> tuple[bool, str]:
-    """Ping the FastAPI /health endpoint and return (is_online, status_text)."""
+    """Check FastAPI availability or report standalone in-process mode."""
+    if APP_MODE == "standalone":
+        return True, "Cloud Mode (Ready)"
+
     try:
-        resp = requests.get(HEALTH_URL, timeout=2)
+        resp = requests.get(HEALTH_URL, timeout=1)
         if resp.ok and resp.json().get("status") == "ok":
             return True, "API Connected"
-        return False, f"API Error ({resp.status_code})"
+        if APP_MODE == "api":
+            return False, f"API Error ({resp.status_code})"
     except requests.exceptions.RequestException:
-        return False, "API Offline"
+        if APP_MODE == "api":
+            return False, "API Offline"
+
+    return True, "Standalone Mode"
+
+
+def should_use_api() -> bool:
+    if APP_MODE == "standalone":
+        return False
+    if APP_MODE == "api":
+        return True
+    try:
+        resp = requests.get(HEALTH_URL, timeout=0.5)
+        return resp.ok and resp.json().get("status") == "ok"
+    except requests.exceptions.RequestException:
+        return False
 
 
 init_session_state()
@@ -1045,9 +1097,15 @@ def render_form_page() -> None:
         }
 
         try:
-            resp = requests.post(PREDICT_URL, json=payload, timeout=10)
-            resp.raise_for_status()
-            st.session_state.prediction_result = resp.json()
+            if should_use_api():
+                resp = requests.post(PREDICT_URL, json=payload, timeout=10)
+                resp.raise_for_status()
+                prediction = resp.json()
+            else:
+                model = get_local_risk_model()
+                prediction = predict_risk_from_dict(model, payload)
+
+            st.session_state.prediction_result = prediction
             st.session_state.submitted_inputs = display_inputs
             st.session_state.input_summary = (
                 f"BMI: {bmi} | Age Group: {AGE_LABELS[age]} | {GEN_HLTH_LABELS[gen_hlth]} | "
@@ -1057,6 +1115,8 @@ def render_form_page() -> None:
             st.rerun()
         except requests.exceptions.RequestException as exc:
             st.error(f"Could not reach FastAPI backend at {PREDICT_URL}. Make sure Uvicorn is running. ({exc})")
+        except Exception as exc:
+            st.error(f"Prediction failed: {exc}")
 
 
 def render_results_page() -> None:
@@ -1158,22 +1218,30 @@ f"""<div class="result-banner" style="background:{style['bg']};border:1px solid 
 
 
 def send_assistant_question(question_text: str) -> None:
-    """Append a user question, query the FastAPI assistant endpoint, and record the reply."""
+    """Append a user question, query FastAPI or the lightweight assistant, and record the reply."""
     q_clean = question_text.strip()
     if not q_clean:
         return
 
     st.session_state.chat_messages.append({"role": "user", "content": q_clean})
     try:
-        resp = requests.post(
-            ASSISTANT_URL,
-            json={"question": q_clean},
-            timeout=120,
-        )
-        resp.raise_for_status()
-        reply = resp.json().get("answer", "No response returned.")
+        if should_use_api():
+            resp = requests.post(
+                ASSISTANT_URL,
+                json={"question": q_clean},
+                timeout=120,
+            )
+            resp.raise_for_status()
+            reply = resp.json().get("answer", "No response returned.")
+        else:
+            hf_token = _get_config("HF_TOKEN") or _get_config("HUGGINGFACEHUB_API_TOKEN")
+            hf_model_id = _get_config("HF_MODEL_ID") or None
+            assistant = get_local_assistant()
+            reply = assistant.ask(q_clean, hf_token=hf_token or None, model_id=hf_model_id)
     except requests.exceptions.RequestException as exc:
         reply = f"Could not reach assistant endpoint at {ASSISTANT_URL}. ({exc})"
+    except Exception as exc:
+        reply = f"Assistant error: {exc}"
 
     st.session_state.chat_messages.append({"role": "assistant", "content": reply})
 
